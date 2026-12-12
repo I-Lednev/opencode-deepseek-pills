@@ -9,7 +9,7 @@ const { Schema } = require("effect")
 const CNY_PER_USD = 6.6854
 
 // Версия плагина и адрес манифеста обновлений на GitHub Pages.
-const PLUGIN_VERSION = "1.4.0"
+const PLUGIN_VERSION = "1.4.1"
 const UPDATE_MANIFEST_URL =
   "https://raw.githubusercontent.com/I-Lednev/opencode-deepseek-pills/main/docs/version.json"
 const UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000
@@ -939,6 +939,10 @@ const definition = Plugin.define({
   try {
     const spMarks = new Map()
     const spParts = new Map()
+    const spEnergy = new Map()      // sid -> Вт·ч
+    const spEnergyTotal = { wh: 0 }
+    let spLastSid = null
+    let spLastDelta = 0
     const spToolAt = new Map()
     const spToolName = new Map()
     const spCompactAt = new Map()
@@ -965,6 +969,8 @@ const definition = Plugin.define({
       if (partId && prev && prev.partId === partId && text.length >= prev.len) added = text.length - prev.len
       spParts.set(sid, { partId: partId || null, len: text.length })
       if (added <= 0) return
+      spLastSid = sid
+      spLastDelta = now
       const arr = spMarks.get(sid) || []
       arr.push({ t: now, chars: added })
       while (arr.length && now - arr[0].t > 5000) arr.shift()
@@ -1027,7 +1033,16 @@ const definition = Plugin.define({
     const spLoad = async () => {
       try {
         const res = await fetch("http://127.0.0.1:11435/stats", { cache: "no-store" })
-        if (res.ok) setSpStats(await res.json())
+        if (!res.ok) return
+        const st = await res.json()
+        setSpStats(st)
+        const now = Date.now()
+        const active = st && st.busy && spLastSid && now - spLastDelta < 3000 && st.vram && st.vram.power_w
+        if (active) {
+          const wh = (st.vram.power_w / 3600)
+          spEnergyTotal.wh += wh
+          spEnergy.set(spLastSid, (spEnergy.get(spLastSid) || 0) + wh)
+        }
       } catch (e) {}
     }
     spLoad()
@@ -1097,6 +1112,16 @@ const definition = Plugin.define({
         if (tok && tok.total > 0) label += " · " + spShort(tok.total)
 
         const rows = []
+        if (local) {
+          const w = s.vram && s.vram.power_w
+          if (w) rows.push({ id: "power", label: "Сейчас: " + w + " Вт", detail: s.busy ? "идёт генерация" : "модель простаивает" })
+          const wh = spEnergy.get(sid) || 0
+          if (wh > 0.05) {
+            const kwh = wh / 1000
+            const rub = (kwh * 5).toFixed(2)
+            rows.push({ id: "energy", label: "За сессию: " + (wh >= 1000 ? (wh / 1000).toFixed(2) + " кВт·ч" : wh.toFixed(1) + " Вт·ч"), detail: "≈ " + rub + " ₽ при 5 ₽/кВт·ч" })
+          }
+        }
         const avg = spAvg(sid)
         if (avg) rows.push({ id: "avg", label: "Средняя за сессию: " + avg + " ток/с", detail: "по завершённым ответам" })
         if (tok) {

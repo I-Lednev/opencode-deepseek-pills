@@ -1,6 +1,6 @@
 {
     "name":  "opencode-deepseek-pills",
-    "version":  "1.4.0",
+    "version":  "1.4.1",
     "description":  "OpenCode Desktop pills: DeepSeek balance, spend, CBR rate, token speed and local GPU stats.",
     "type":  "module",
     "exports":  {
