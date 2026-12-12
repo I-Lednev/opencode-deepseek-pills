@@ -9,7 +9,7 @@ const { Schema } = require("effect")
 const CNY_PER_USD = 6.6854
 
 // Версия плагина и адрес манифеста обновлений на GitHub Pages.
-const PLUGIN_VERSION = "1.3.7"
+const PLUGIN_VERSION = "1.4.0"
 const UPDATE_MANIFEST_URL =
   "https://raw.githubusercontent.com/I-Lednev/opencode-deepseek-pills/main/docs/version.json"
 const UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000
@@ -935,6 +935,189 @@ function computeTariff(nowMs) {
 
 const definition = Plugin.define({
   setup(ctx) {
+  // ---- speed / tokens pill (1.4.0) ----
+  try {
+    const spMarks = new Map()
+    const spParts = new Map()
+    const spToolAt = new Map()
+    const spToolName = new Map()
+    const spCompactAt = new Map()
+    const [spSpeeds, setSpSpeeds] = createSignal({})
+    const [spStats, setSpStats] = createSignal(null)
+
+    const spFull = (n) => String(Math.round(Number(n) || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, " ")
+    const spShort = (n) => {
+      const v0 = Number(n) || 0
+      if (v0 < 1000) return String(Math.round(v0))
+      const units = ["к", "кк", "ккк", "кккк"]
+      let i = 0
+      let v = v0
+      while (v >= 1000 && i < units.length) { v /= 1000; i++ }
+      const r = v >= 100 ? Math.round(v) : Math.round(v * 10) / 10
+      return String(r).replace(".", ",") + units[i - 1]
+    }
+
+    const spPush = (sid, text, partId) => {
+      if (!sid || !text) return
+      const now = Date.now()
+      const prev = spParts.get(sid)
+      let added = text.length
+      if (partId && prev && prev.partId === partId && text.length >= prev.len) added = text.length - prev.len
+      spParts.set(sid, { partId: partId || null, len: text.length })
+      if (added <= 0) return
+      const arr = spMarks.get(sid) || []
+      arr.push({ t: now, chars: added })
+      while (arr.length && now - arr[0].t > 5000) arr.shift()
+      spMarks.set(sid, arr)
+    }
+
+    const spOnDelta = (evt, name) => {
+      try {
+        const d = evt && (evt.data || evt)
+        if (!d) return
+        const sid = d.sessionID || d.session_id || (d.session && d.session.id) || d.id
+        if (!sid) return
+        if (name && name.indexOf("session.compaction") === 0) spCompactAt.set(sid, Date.now())
+        if (name && name.indexOf("session.tool") === 0) {
+          spToolAt.set(sid, Date.now())
+          const n = d.tool || d.toolName || d.name || (d.part && d.part.tool)
+          if (n) spToolName.set(sid, String(n))
+        }
+        const partId = d.partID || d.part_id || (d.part && d.part.id) || d.messageID || null
+        const text =
+          typeof d.text === "string" ? d.text :
+          typeof d.delta === "string" ? d.delta :
+          typeof d.chunk === "string" ? d.chunk :
+          typeof d.input === "string" ? d.input : ""
+        spPush(sid, text, partId)
+      } catch (e) {}
+    }
+
+    let spAttached = false
+    const spAttach = () => {
+      try {
+        const server = ctx.servers.get("sidecar")
+        const data = server && server.data
+        if (!data || typeof data.on !== "function") return
+        for (const name of ["session.text.delta", "session.reasoning.delta", "session.tool.input.delta", "session.compaction.delta"]) {
+          try { data.on(name, (e) => spOnDelta(e, name)) } catch (e) {}
+        }
+        spAttached = true
+      } catch (e) {}
+    }
+    spAttach()
+    setInterval(() => { if (!spAttached) spAttach() }, 3000)
+
+    setInterval(() => {
+      try {
+        const now = Date.now()
+        const out = {}
+        for (const [sid, arr] of spMarks) {
+          while (arr.length && now - arr[0].t > 5000) arr.shift()
+          if (!arr.length) continue
+          let chars = 0
+          for (const m of arr) chars += m.chars
+          const span = Math.max(600, now - arr[0].t)
+          out[sid] = Math.round(Math.min(chars / 3.5 / (span / 1000), 250) * 10) / 10
+        }
+        setSpSpeeds(out)
+      } catch (e) {}
+    }, 400)
+
+    const spLoad = async () => {
+      try {
+        const res = await fetch("http://127.0.0.1:11435/stats", { cache: "no-store" })
+        if (res.ok) setSpStats(await res.json())
+      } catch (e) {}
+    }
+    spLoad()
+    setInterval(spLoad, 1000)
+
+    const spTokens = (sid) => {
+      try {
+        const server = ctx.servers.get("sidecar")
+        const data = server && server.data
+        if (!data || !data.session || !sid) return null
+        const info = data.session.get(sid)
+        const t = info && info.tokens
+        if (!t) return null
+        const input = t.input || 0
+        const output = t.output || 0
+        const cacheRead = (t.cache && t.cache.read) || 0
+        return { input, output, cacheRead, reasoning: t.reasoning || 0, total: input + output + cacheRead }
+      } catch (e) { return null }
+    }
+
+    const spAvg = (sid) => {
+      try {
+        const server = ctx.servers.get("sidecar")
+        const data = server && server.data
+        if (!data || !data.session || !sid) return null
+        const list = data.session.message.list(sid) || []
+        let out = 0
+        let secs = 0
+        let count = 0
+        for (let i = Math.max(0, list.length - 60); i < list.length; i++) {
+          const m = list[i]
+          if (!m || m.role !== "assistant" || !m.tokens || !m.time) continue
+          const o = m.tokens.output || 0
+          const d = ((m.time.completed || 0) - (m.time.created || 0)) / 1000
+          if (o > 5 && d > 0.3) { out += o; secs += d; count++ }
+        }
+        if (!count || !secs) return null
+        return Math.round(out / secs)
+      } catch (e) { return null }
+    }
+
+    ctx.add(ComposerPill, {
+      id: "tok-speed",
+      order: -10,
+      show: (input) => {
+        const now = Date.now()
+        const s = spStats()
+        const sid = input && input.session && (input.session.id || input.session.sessionID)
+        const local = !!(s && s.model)
+        let v = (sid && spSpeeds()[sid]) || 0
+        if (local && s.busy && s.tps > 0) v = Math.max(v, s.tps)
+
+        const toolTs = (sid && spToolAt.get(sid)) || 0
+        const writing = toolTs > 0 && now - toolTs < 4000
+        const tool = sid ? spToolName.get(sid) : null
+        const compactTs = (sid && spCompactAt.get(sid)) || 0
+        const compacting = compactTs > 0 && now - compactTs < 4000
+
+        let label
+        if (v > 0.5) label = (v >= 10 ? String(Math.round(v)) : v.toFixed(1)) + " ток/с"
+        else if (compacting) label = "компактизация…"
+        else if (writing) label = (tool === "write" || tool === "edit") ? "запись файла…" : "инструмент…"
+        else label = "0 ток/с"
+        if (local && s.gpu_share) label += " · GPU " + s.gpu_share + "%"
+
+        const tok = spTokens(sid)
+        if (tok && tok.total > 0) label += " · " + spShort(tok.total)
+
+        const rows = []
+        const avg = spAvg(sid)
+        if (avg) rows.push({ id: "avg", label: "Средняя за сессию: " + avg + " ток/с", detail: "по завершённым ответам" })
+        if (tok) {
+          rows.push({
+            id: "tokens",
+            label: "Токены за сессию: " + spFull(tok.total),
+            detail: "вход " + spFull(tok.input) + " · выход " + spFull(tok.output) + " · кэш " + spFull(tok.cacheRead),
+          })
+        }
+        if (local) {
+          rows.push({ id: "split", label: "GPU " + s.gpu_share + "% / CPU " + s.cpu_share + "%", detail: (s.vram_bytes / 1073741824).toFixed(1) + " из " + (s.size_bytes / 1073741824).toFixed(1) + " ГБ на видеокарте" })
+          if (s.vram) rows.push({ id: "vram", label: "Видеопамять " + (s.vram.used_mb / 1024).toFixed(1) + " / " + (s.vram.total_mb / 1024).toFixed(1) + " ГБ", detail: "свободно " + (s.vram.free_mb / 1024).toFixed(1) + " ГБ" })
+          if (s.context) rows.push({ id: "ctx", label: "Контекст " + spFull(s.context), detail: "выделен заранее" })
+          if (s.model) rows.push({ id: "model", label: s.model, detail: "модель в памяти" })
+        }
+
+        return { label, title: "Скорость, токены сессии и раскладка по CPU/GPU", rows: rows.length ? rows : undefined }
+      },
+    })
+  } catch (e) {}
+
     const client = ctx.main(Status)
     const [now, setNow] = createSignal(Date.now())
     const [displayCurrency, setDisplayCurrency] = createSignal("CNY")
