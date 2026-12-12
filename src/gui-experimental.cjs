@@ -9,7 +9,7 @@ const { Schema } = require("effect")
 const CNY_PER_USD = 6.6854
 
 // Версия плагина и адрес манифеста обновлений на GitHub Pages.
-const PLUGIN_VERSION = "1.4.1"
+const PLUGIN_VERSION = "1.4.2"
 const UPDATE_MANIFEST_URL =
   "https://raw.githubusercontent.com/I-Lednev/opencode-deepseek-pills/main/docs/version.json"
 const UPDATE_CHECK_INTERVAL = 6 * 60 * 60 * 1000
@@ -1107,6 +1107,7 @@ const definition = Plugin.define({
         else if (writing) label = (tool === "write" || tool === "edit") ? "запись файла…" : "инструмент…"
         else label = "0 ток/с"
         if (local && s.gpu_share) label += " · GPU " + s.gpu_share + "%"
+        if (local && s.vram && s.vram.power_w) label += " · " + Math.round(s.vram.power_w) + " Вт"
 
         const tok = spTokens(sid)
         if (tok && tok.total > 0) label += " · " + spShort(tok.total)
